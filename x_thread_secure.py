@@ -11,7 +11,6 @@ Xの利用規約を遵守してください。予告なく動作しなくなる�
 - 入力は数字のみの投稿IDまたは正規のステータスURLに限定
 - 全HTTPリクエストにタイムアウトを設定
 - レスポンスサイズに上限を設定
-- 親を辿る回数に上限を設定
 - エラー時に内部情報を漏洩しない
 """
 
@@ -21,12 +20,11 @@ import re
 import sys
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse, quote
+from urllib.parse import quote
 
 # 設定
-TIMEOUT = 15
-MAX_RESPONSE_BYTES = 1_000_000  # 1MB
-MAX_PARENT_WALK = 20
+TIMEOUT = 20
+MAX_RESPONSE_BYTES = 1_500_000  # 1.5MB
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -38,48 +36,59 @@ PUBLIC_WEB_BEARER = (
     "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 )
 
-# 現在のクエリID（変更される可能性あり）
-QUERY_IDS = {
-    "TweetResultByRestId": "crh53lQpIWmyLnuFHbQZBA",
-}
+# 現行のクエリID（変更される可能性あり）
+QUERY_ID = "crh53lQpIWmyLnuFHbQZBA"  # TweetResultByRestId
 
 STATUS_URL_RE = re.compile(
     r"https?://(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/[^/]+/status(?:es)?/(\d+)"
 )
 
+# Relayフラグ（現行のGraphQLで必須。省略すると422になる）
+RELAY_FLAGS = [
+    "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider",
+    "__relay_internal__pv__replydownvoteenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider",
+    "__relay_internal__pv__brandpartnerlabelenabledrelayprovider",
+    "__relay_internal__pv__brandpartnerreviewenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetcomponentsmediavideochaptersfetchenabledrelayprovider",
+    "__relay_internal__pv__composerv2enabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider",
+    "__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider",
+]
+
 
 def validate_and_extract_id(target: str) -> str:
-    """入力を検証し、投稿IDを抽出する。不正な場合は例外を発生させる。"""
+    """入力を検証し、投稿IDを抽出する。"""
     target = target.strip()
-
-    # 純粋な数字ID
     if re.fullmatch(r"[0-9]{5,25}", target):
         return target
-
-    # ステータスURL
     m = STATUS_URL_RE.search(target)
     if m:
         return m.group(1)
-
     raise ValueError("無効な入力です。ステータスURLまたは投稿ID（数字）を指定してください。")
 
 
-def http_get(url: str, headers: dict | None = None) -> bytes:
-    """サイズ制限とタイムアウト付きのGETリクエスト。"""
-    req = urllib.request.Request(url, headers=headers or {})
+def http_request(method: str, url: str, headers: dict | None = None, data: bytes | None = None) -> bytes:
+    """サイズ制限とタイムアウト付きのHTTPリクエスト。"""
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     req.add_header("User-Agent", USER_AGENT)
+    if data is not None and "Content-Type" not in (headers or {}):
+        req.add_header("Content-Type", "application/json")
 
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            data = b""
+            body = b""
             while True:
                 chunk = resp.read(65536)
                 if not chunk:
                     break
-                data += chunk
-                if len(data) > MAX_RESPONSE_BYTES:
+                body += chunk
+                if len(body) > MAX_RESPONSE_BYTES:
                     raise ValueError("レスポンスが大きすぎます")
-            return data
+            return body
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"HTTPエラー: {e.code}") from None
     except urllib.error.URLError as e:
@@ -87,9 +96,10 @@ def http_get(url: str, headers: dict | None = None) -> bytes:
 
 
 def get_guest_token() -> str:
-    """ゲストトークンを取得する。"""
+    """ゲストトークンを取得する（POST必須）。"""
     url = "https://api.twitter.com/1.1/guest/activate.json"
-    data = http_get(url, headers={"Authorization": f"Bearer {PUBLIC_WEB_BEARER}"})
+    headers = {"Authorization": f"Bearer {PUBLIC_WEB_BEARER}"}
+    data = http_request("POST", url, headers=headers, data=b"{}")
     try:
         result = json.loads(data.decode("utf-8"))
         token = result.get("guest_token")
@@ -102,12 +112,9 @@ def get_guest_token() -> str:
 
 def fetch_tweet(tweet_id: str, guest_token: str) -> dict:
     """TweetResultByRestIdで投稿を取得する。"""
-    query_id = QUERY_IDS["TweetResultByRestId"]
     variables = {
-        "tweetId": tweet_id,
-        "withCommunity": False,
-        "includePromotedContent": False,
-        "withVoice": False,
+        "restId": tweet_id,
+        **{flag: False for flag in RELAY_FLAGS},
     }
     features = {
         "rweb_tipjar_consumption_enabled": True,
@@ -140,7 +147,7 @@ def fetch_tweet(tweet_id: str, guest_token: str) -> dict:
         "features": json.dumps(features, separators=(",", ":")),
     }
     query_string = "&".join(f"{k}={quote(v)}" for k, v in params.items())
-    url = f"https://x.com/i/api/graphql/{query_id}/TweetResultByRestId?{query_string}"
+    url = f"https://x.com/i/api/graphql/{QUERY_ID}/TweetResultByRestId?{query_string}"
 
     headers = {
         "Authorization": f"Bearer {PUBLIC_WEB_BEARER}",
@@ -148,7 +155,7 @@ def fetch_tweet(tweet_id: str, guest_token: str) -> dict:
         "Accept": "application/json",
     }
 
-    data = http_get(url, headers=headers)
+    data = http_request("GET", url, headers=headers)
     try:
         return json.loads(data.decode("utf-8"))
     except json.JSONDecodeError:
@@ -156,9 +163,12 @@ def fetch_tweet(tweet_id: str, guest_token: str) -> dict:
 
 
 def extract_text(tweet_result: dict) -> tuple[str, str, str]:
-    """投稿からテキスト、作者、作成日時を抽出する。"""
+    """投稿からテキスト・作者・作成日時を抽出する。
+    長文（note）の全文にも対応。
+    """
     try:
-        result = tweet_result["data"]["tweetResult"]["result"]
+        container = tweet_result.get("data", {}).get("tweet_result_by_rest_id", {})
+        result = container.get("result", {})
         if result.get("__typename") == "TweetWithVisibilityResults":
             result = result.get("tweet", result)
 
@@ -166,12 +176,28 @@ def extract_text(tweet_result: dict) -> tuple[str, str, str]:
         core = result.get("core", {}).get("user_results", {}).get("result", {})
         user_legacy = core.get("legacy", {})
 
+        # 通常テキスト
         text = legacy.get("full_text") or legacy.get("text") or ""
-        author = user_legacy.get("screen_name") or core.get("core", {}).get("screen_name") or "unknown"
+
+        # 長文（note）の全文を優先
+        note = (
+            result.get("note_tweet", {})
+            .get("note_tweet_results", {})
+            .get("result", {})
+            .get("text")
+        )
+        if note:
+            text = note
+
+        author = (
+            user_legacy.get("screen_name")
+            or core.get("core", {}).get("screen_name")
+            or "unknown"
+        )
         created_at = legacy.get("created_at") or ""
 
         return text, author, created_at
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, AttributeError):
         return "", "unknown", ""
 
 
@@ -195,7 +221,10 @@ def main() -> int:
         text, author, created_at = extract_text(raw)
 
         if not text:
-            print("エラー: 投稿を取得できませんでした（非公開・削除済み・制限の可能性）", file=sys.stderr)
+            print(
+                "エラー: 投稿を取得できませんでした（非公開・削除済み・制限の可能性）",
+                file=sys.stderr,
+            )
             return 3
 
         if args.json:
