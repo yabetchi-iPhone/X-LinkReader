@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""
+x_thread_secure.py
+X（Twitter）の公開投稿をブラウザ・ログイン・APIキーなしで取得するCLIツール。
+
+非公式のゲストGraphQLを使用しています。
+個別の投稿を読むためのものであり、大量収集やポーリングには使用しないでください。
+Xの利用規約を遵守してください。予告なく動作しなくなる可能性があります。
+
+セキュリティ対策:
+- 入力は数字のみの投稿IDまたは正規のステータスURLに限定
+- 全HTTPリクエストにタイムアウトを設定
+- レスポンスサイズに上限を設定
+- 親を辿る回数に上限を設定
+- エラー時に内部情報を漏洩しない
+"""
+
+import argparse
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse, quote
+
+# 設定
+TIMEOUT = 15
+MAX_RESPONSE_BYTES = 1_000_000  # 1MB
+MAX_PARENT_WALK = 20
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+# 公開されているX WebクライアントのBearerトークン（ユーザー認証情報ではない）
+PUBLIC_WEB_BEARER = (
+    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
+    "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+)
+
+# 現在のクエリID（変更される可能性あり）
+QUERY_IDS = {
+    "TweetResultByRestId": "crh53lQpIWmyLnuFHbQZBA",
+}
+
+STATUS_URL_RE = re.compile(
+    r"https?://(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/[^/]+/status(?:es)?/(\d+)"
+)
+
+
+def validate_and_extract_id(target: str) -> str:
+    """入力を検証し、投稿IDを抽出する。不正な場合は例外を発生させる。"""
+    target = target.strip()
+
+    # 純粋な数字ID
+    if re.fullmatch(r"[0-9]{5,25}", target):
+        return target
+
+    # ステータスURL
+    m = STATUS_URL_RE.search(target)
+    if m:
+        return m.group(1)
+
+    raise ValueError("無効な入力です。ステータスURLまたは投稿ID（数字）を指定してください。")
+
+
+def http_get(url: str, headers: dict | None = None) -> bytes:
+    """サイズ制限とタイムアウト付きのGETリクエスト。"""
+    req = urllib.request.Request(url, headers=headers or {})
+    req.add_header("User-Agent", USER_AGENT)
+
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            data = b""
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > MAX_RESPONSE_BYTES:
+                    raise ValueError("レスポンスが大きすぎます")
+            return data
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTPエラー: {e.code}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"ネットワークエラー: {e.reason}") from None
+
+
+def get_guest_token() -> str:
+    """ゲストトークンを取得する。"""
+    url = "https://api.twitter.com/1.1/guest/activate.json"
+    data = http_get(url, headers={"Authorization": f"Bearer {PUBLIC_WEB_BEARER}"})
+    try:
+        result = json.loads(data.decode("utf-8"))
+        token = result.get("guest_token")
+        if not token or not isinstance(token, str):
+            raise ValueError("ゲストトークンの取得に失敗しました")
+        return token
+    except (json.JSONDecodeError, KeyError):
+        raise RuntimeError("ゲストトークンの解析に失敗しました") from None
+
+
+def fetch_tweet(tweet_id: str, guest_token: str) -> dict:
+    """TweetResultByRestIdで投稿を取得する。"""
+    query_id = QUERY_IDS["TweetResultByRestId"]
+    variables = {
+        "tweetId": tweet_id,
+        "withCommunity": False,
+        "includePromotedContent": False,
+        "withVoice": False,
+    }
+    features = {
+        "rweb_tipjar_consumption_enabled": True,
+        "responsive_web_graphql_exclude_directive_enabled": True,
+        "verified_phone_label_enabled": False,
+        "creator_subscriptions_tweet_preview_api_enabled": True,
+        "responsive_web_graphql_timeline_navigation_enabled": True,
+        "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
+        "communities_web_enable_tweet_community_results_fetch": True,
+        "c9s_tweet_anatomy_moderator_badge_enabled": True,
+        "articles_preview_enabled": True,
+        "responsive_web_edit_tweet_api_enabled": True,
+        "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
+        "view_counts_everywhere_api_enabled": True,
+        "longform_notetweets_consumption_enabled": True,
+        "responsive_web_twitter_article_tweet_consumption_enabled": True,
+        "tweet_awards_web_tipping_enabled": False,
+        "creator_subscriptions_quote_tweet_preview_enabled": False,
+        "freedom_of_speech_not_reach_fetch_enabled": True,
+        "standardized_nudges_misinfo": True,
+        "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
+        "rweb_video_timestamps_enabled": True,
+        "longform_notetweets_rich_text_read_enabled": True,
+        "longform_notetweets_inline_media_enabled": True,
+        "responsive_web_enhance_cards_enabled": False,
+    }
+
+    params = {
+        "variables": json.dumps(variables, separators=(",", ":")),
+        "features": json.dumps(features, separators=(",", ":")),
+    }
+    query_string = "&".join(f"{k}={quote(v)}" for k, v in params.items())
+    url = f"https://x.com/i/api/graphql/{query_id}/TweetResultByRestId?{query_string}"
+
+    headers = {
+        "Authorization": f"Bearer {PUBLIC_WEB_BEARER}",
+        "X-Guest-Token": guest_token,
+        "Accept": "application/json",
+    }
+
+    data = http_get(url, headers=headers)
+    try:
+        return json.loads(data.decode("utf-8"))
+    except json.JSONDecodeError:
+        raise RuntimeError("投稿データの解析に失敗しました") from None
+
+
+def extract_text(tweet_result: dict) -> tuple[str, str, str]:
+    """投稿からテキスト、作者、作成日時を抽出する。"""
+    try:
+        result = tweet_result["data"]["tweetResult"]["result"]
+        if result.get("__typename") == "TweetWithVisibilityResults":
+            result = result.get("tweet", result)
+
+        legacy = result.get("legacy", {})
+        core = result.get("core", {}).get("user_results", {}).get("result", {})
+        user_legacy = core.get("legacy", {})
+
+        text = legacy.get("full_text") or legacy.get("text") or ""
+        author = user_legacy.get("screen_name") or core.get("core", {}).get("screen_name") or "unknown"
+        created_at = legacy.get("created_at") or ""
+
+        return text, author, created_at
+    except (KeyError, TypeError):
+        return "", "unknown", ""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Xの公開投稿を取得します（非公式・個人利用向け）"
+    )
+    parser.add_argument("target", help="ステータスURLまたは投稿ID")
+    parser.add_argument("--json", action="store_true", help="JSON形式で出力")
+    args = parser.parse_args()
+
+    try:
+        tweet_id = validate_and_extract_id(args.target)
+    except ValueError as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 2
+
+    try:
+        guest_token = get_guest_token()
+        raw = fetch_tweet(tweet_id, guest_token)
+        text, author, created_at = extract_text(raw)
+
+        if not text:
+            print("エラー: 投稿を取得できませんでした（非公開・削除済み・制限の可能性）", file=sys.stderr)
+            return 3
+
+        if args.json:
+            output = {
+                "id": tweet_id,
+                "author": author,
+                "text": text,
+                "created_at": created_at,
+                "url": f"https://x.com/{author}/status/{tweet_id}",
+            }
+            print(json.dumps(output, ensure_ascii=False, indent=2))
+        else:
+            print(f"@{author} / {tweet_id}")
+            if created_at:
+                print(f"作成日時: {created_at}")
+            print()
+            print(text)
+
+        return 0
+
+    except Exception as e:
+        print(f"エラー: 取得に失敗しました ({type(e).__name__})", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
