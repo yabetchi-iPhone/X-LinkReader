@@ -114,6 +114,7 @@ def fetch_tweet(tweet_id: str, guest_token: str) -> dict:
     """TweetResultByRestIdで投稿を取得する。"""
     variables = {
         "restId": tweet_id,
+        "withFocalTweet": False,
         **{flag: False for flag in RELAY_FLAGS},
     }
     features = {
