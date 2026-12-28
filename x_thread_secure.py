@@ -163,15 +163,78 @@ def fetch_tweet(tweet_id: str, guest_token: str) -> dict:
         raise RuntimeError("投稿データの解析に失敗しました") from None
 
 
+def unwrap_result(tweet_result: dict) -> dict:
+    """TweetResultByRestId のレスポンスから投稿本体を取り出す。"""
+    container = tweet_result.get("data", {}).get("tweet_result_by_rest_id", {})
+    result = container.get("result", {}) or {}
+    if result.get("__typename") == "TweetWithVisibilityResults":
+        result = result.get("tweet", result)
+    return result
+
+
+MEDIA_TYPES = {"photo", "video", "animated_gif"}
+
+
+def extract_media(result: dict) -> list:
+    """投稿JSONから添付メディア（画像・動画）のURLと代替テキストを拾う。
+
+    旧形式（legacy.extended_entities.media）と新形式のどちらでも拾えるよう、
+    投稿の中を再帰的に探して media_url_https 等を持つ辞書を集める。
+    動画は最高ビットレートのmp4も添える。URLは https のものだけ通す。
+    """
+    media, seen = [], set()
+
+    def best_mp4(node):
+        variants = (node.get("video_info") or {}).get("variants") or []
+        mp4s = [
+            v for v in variants
+            if isinstance(v, dict)
+            and v.get("content_type") == "video/mp4"
+            and str(v.get("url", "")).startswith("https://")
+        ]
+        if not mp4s:
+            return None
+        return max(mp4s, key=lambda v: v.get("bitrate") or 0)["url"]
+
+    def walk(node):
+        if isinstance(node, dict):
+            url = (
+                node.get("media_url_https")
+                or node.get("preview_image_url")
+                or node.get("image_url")
+            )
+            mtype = node.get("type")
+            if (
+                isinstance(url, str)
+                and url.startswith("https://")
+                and (mtype in MEDIA_TYPES or "media_url_https" in node)
+                and url not in seen
+            ):
+                seen.add(url)
+                entry = {"type": mtype or "photo", "url": url}
+                alt = node.get("ext_alt_text") or node.get("alt_text")
+                if alt:
+                    entry["alt_text"] = alt
+                mp4 = best_mp4(node)
+                if mp4:
+                    entry["video_url"] = mp4
+                media.append(entry)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(result)
+    return media
+
+
 def extract_text(tweet_result: dict) -> tuple[str, str, str]:
     """投稿からテキスト・作者・作成日時を抽出する。
     長文（note）の全文にも対応。
     """
     try:
-        container = tweet_result.get("data", {}).get("tweet_result_by_rest_id", {})
-        result = container.get("result", {})
-        if result.get("__typename") == "TweetWithVisibilityResults":
-            result = result.get("tweet", result)
+        result = unwrap_result(tweet_result)
 
         legacy = result.get("legacy", {})
         core = result.get("core", {}).get("user_results", {}).get("result", {})
@@ -220,8 +283,9 @@ def main() -> int:
         guest_token = get_guest_token()
         raw = fetch_tweet(tweet_id, guest_token)
         text, author, created_at = extract_text(raw)
+        media = extract_media(unwrap_result(raw))
 
-        if not text:
+        if not text and not media:
             print(
                 "エラー: 投稿を取得できませんでした（非公開・削除済み・制限の可能性）",
                 file=sys.stderr,
@@ -235,6 +299,7 @@ def main() -> int:
                 "text": text,
                 "created_at": created_at,
                 "url": f"https://x.com/{author}/status/{tweet_id}",
+                "media": media,
             }
             print(json.dumps(output, ensure_ascii=False, indent=2))
         else:
@@ -243,6 +308,11 @@ def main() -> int:
                 print(f"作成日時: {created_at}")
             print()
             print(text)
+            for item in media:
+                label = item.get("alt_text") or item["type"]
+                print(f"添付メディア: {label} {item['url']}")
+                if item.get("video_url"):
+                    print(f"  動画: {item['video_url']}")
 
         return 0
 

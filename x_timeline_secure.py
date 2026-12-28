@@ -15,7 +15,7 @@ import re
 import sys
 from urllib.parse import quote
 
-from x_thread_secure import get_guest_token, http_request, PUBLIC_WEB_BEARER
+from x_thread_secure import extract_media, get_guest_token, http_request, PUBLIC_WEB_BEARER
 
 QUERY_ID = "JPHh5YxR8-2_Y5zRE0FHrQ"  # UserOriginalsTimeline（2026-12-26 実測）
 SCREEN_NAME_RE = re.compile(r"[A-Za-z0-9_]{1,15}")
@@ -64,63 +64,6 @@ def fetch_timeline(screen_name: str, guest_token: str, count: int = 20) -> dict:
         return json.loads(data.decode("utf-8"))
     except json.JSONDecodeError:
         raise RuntimeError("タイムラインデータの解析に失敗しました") from None
-
-
-MEDIA_TYPES = {"photo", "video", "animated_gif"}
-
-
-def extract_media(result: dict) -> list:
-    """投稿JSONから添付メディア（画像・動画）のURLと代替テキストを拾う。
-
-    旧形式（legacy.extended_entities.media）と新形式のどちらでも拾えるよう、
-    投稿の中を再帰的に探して media_url_https 等を持つ辞書を集める。
-    動画は最高ビットレートのmp4も添える。URLは https のものだけ通す。
-    """
-    media, seen = [], set()
-
-    def best_mp4(node):
-        variants = (node.get("video_info") or {}).get("variants") or []
-        mp4s = [
-            v for v in variants
-            if isinstance(v, dict)
-            and v.get("content_type") == "video/mp4"
-            and str(v.get("url", "")).startswith("https://")
-        ]
-        if not mp4s:
-            return None
-        return max(mp4s, key=lambda v: v.get("bitrate") or 0)["url"]
-
-    def walk(node):
-        if isinstance(node, dict):
-            url = (
-                node.get("media_url_https")
-                or node.get("preview_image_url")
-                or node.get("image_url")
-            )
-            mtype = node.get("type")
-            if (
-                isinstance(url, str)
-                and url.startswith("https://")
-                and (mtype in MEDIA_TYPES or "media_url_https" in node)
-                and url not in seen
-            ):
-                seen.add(url)
-                entry = {"type": mtype or "photo", "url": url}
-                alt = node.get("ext_alt_text") or node.get("alt_text")
-                if alt:
-                    entry["alt_text"] = alt
-                mp4 = best_mp4(node)
-                if mp4:
-                    entry["video_url"] = mp4
-                media.append(entry)
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v)
-
-    walk(result)
-    return media
 
 
 def extract_posts(data: dict) -> list:
