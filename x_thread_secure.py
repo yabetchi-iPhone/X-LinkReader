@@ -39,6 +39,9 @@ PUBLIC_WEB_BEARER = (
 # 現行のクエリID（変更される可能性あり）
 QUERY_ID = "crh53lQpIWmyLnuFHbQZBA"  # TweetResultByRestId
 
+# --thread 指定時に親投稿を遡る最大件数（無限ループ・過剰取得の防止）
+MAX_PARENT_WALK = 10
+
 STATUS_URL_RE = re.compile(
     r"https?://(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/[^/]+/status(?:es)?/(\d+)"
 )
@@ -240,8 +243,14 @@ def extract_text(tweet_result: dict) -> tuple[str, str, str]:
         core = result.get("core", {}).get("user_results", {}).get("result", {})
         user_legacy = core.get("legacy", {})
 
-        # 通常テキスト
-        text = legacy.get("full_text") or legacy.get("text") or ""
+        # 通常テキスト（legacyに無い場合はdetails.full_text）
+        details = result.get("details", {})
+        text = (
+            legacy.get("full_text")
+            or legacy.get("text")
+            or details.get("full_text")
+            or ""
+        )
 
         # 長文（note）の全文を優先
         note = (
@@ -259,10 +268,73 @@ def extract_text(tweet_result: dict) -> tuple[str, str, str]:
             or "unknown"
         )
         created_at = legacy.get("created_at") or ""
+        if not created_at and isinstance(details.get("created_at_ms"), int):
+            created_at = str(details["created_at_ms"])
 
         return text, author, created_at
     except (KeyError, TypeError, AttributeError):
         return "", "unknown", ""
+
+
+def extract_post(tweet_result: dict, tweet_id: str) -> dict:
+    """投稿1件を、親投稿ID（返信先）も含めた辞書に整形する。"""
+    text, author, created_at = extract_text(tweet_result)
+    result = unwrap_result(tweet_result)
+    legacy = result.get("legacy", {}) if isinstance(result, dict) else {}
+    parent_id = legacy.get("in_reply_to_status_id_str") or (
+        result.get("reply_to_results", {}).get("rest_id")
+        if isinstance(result, dict)
+        else None
+    )
+    if not (isinstance(parent_id, str) and parent_id.isdigit()):
+        parent_id = None
+    return {
+        "id": tweet_id,
+        "author": author,
+        "text": text,
+        "created_at": created_at,
+        "url": f"https://x.com/{author}/status/{tweet_id}",
+        "media": extract_media(result),
+        "in_reply_to_id": parent_id,
+    }
+
+
+def walk_thread(fetch_one, start_id: str, max_walk: int = MAX_PARENT_WALK):
+    """開始投稿から親投稿を遡り、古い順のリストで返す。
+
+    fetch_one(tweet_id) は TweetResultByRestId の生レスポンスを返す関数。
+    戻り値は (posts, truncated)。truncated は遡りを途中で止めた理由
+    （上限到達・循環・親の取得失敗）で、最後まで遡れたら None。
+    親が削除・非公開でも、取得できた分は捨てずに返す。
+    """
+    posts, seen, truncated = [], set(), None
+    current_id = start_id
+    while current_id is not None:
+        if current_id in seen:
+            truncated = "循環を検出したため停止"
+            break
+        if len(posts) > max_walk:
+            truncated = f"遡り上限（{max_walk}件）に到達"
+            break
+        seen.add(current_id)
+        try:
+            raw = fetch_one(current_id)
+        except Exception:
+            if not posts:
+                raise
+            truncated = "親投稿を取得できなかったため停止（削除・非公開の可能性）"
+            break
+        post = extract_post(raw, current_id)
+        if not post["text"] and not post["media"]:
+            if not posts:
+                posts.append(post)
+            else:
+                truncated = "親投稿を取得できなかったため停止（削除・非公開の可能性）"
+            break
+        posts.append(post)
+        current_id = post["in_reply_to_id"]
+    posts.reverse()
+    return posts, truncated
 
 
 def main() -> int:
@@ -271,6 +343,11 @@ def main() -> int:
     )
     parser.add_argument("target", help="ステータスURLまたは投稿ID")
     parser.add_argument("--json", action="store_true", help="JSON形式で出力")
+    parser.add_argument(
+        "--thread",
+        action="store_true",
+        help=f"返信先の親投稿を最大{MAX_PARENT_WALK}件まで遡って古い順に出力",
+    )
     args = parser.parse_args()
 
     try:
@@ -281,6 +358,37 @@ def main() -> int:
 
     try:
         guest_token = get_guest_token()
+
+        if args.thread:
+            posts, truncated = walk_thread(
+                lambda tid: fetch_tweet(tid, guest_token), tweet_id
+            )
+            if not posts or (not posts[-1]["text"] and not posts[-1]["media"]):
+                print(
+                    "エラー: 投稿を取得できませんでした（非公開・削除済み・制限の可能性）",
+                    file=sys.stderr,
+                )
+                return 3
+            if args.json:
+                output = {"thread": posts, "truncated": truncated}
+                print(json.dumps(output, ensure_ascii=False, indent=2))
+            else:
+                for i, post in enumerate(posts, 1):
+                    print(f"[{i}/{len(posts)}] @{post['author']} / {post['id']}")
+                    if post["created_at"]:
+                        print(f"作成日時: {post['created_at']}")
+                    print()
+                    print(post["text"])
+                    for item in post["media"]:
+                        label = item.get("alt_text") or item["type"]
+                        print(f"添付メディア: {label} {item['url']}")
+                        if item.get("video_url"):
+                            print(f"  動画: {item['video_url']}")
+                    print()
+                if truncated:
+                    print(f"※ {truncated}", file=sys.stderr)
+            return 0
+
         raw = fetch_tweet(tweet_id, guest_token)
         text, author, created_at = extract_text(raw)
         media = extract_media(unwrap_result(raw))
