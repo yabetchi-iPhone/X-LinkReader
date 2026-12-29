@@ -7,14 +7,14 @@ X はクラウド側のブラウザを 403 で弾くので、AIエージェン�
 非公式のゲストGraphQLを使用しています。
 個別の投稿やアカウントの新着を確認するためのツールです。
 
+どちらも標準ライブラリのみで動作します。肥大化を避けるため、機能は必要最小限に絞っています。
+
 ## ツール一覧
 
 | ファイル | 用途 |
 |---------|------|
-| `x_thread_secure.py` | 単一投稿の本文取得 |
-| `x_timeline_secure.py` | ユーザーの最新投稿一覧取得 |
-
-どちらも標準ライブラリのみで動作します。
+| `x_thread_secure.py` | 単一投稿の本文・添付メディア取得。`--thread` で親投稿を遡って取得 |
+| `x_timeline_secure.py` | ユーザーの最新投稿一覧取得（添付メディア付き） |
 
 ## 使い方
 
@@ -25,12 +25,27 @@ python3 x_thread_secure.py "https://x.com/user/status/1234567890123456789"
 python3 x_thread_secure.py 1234567890123456789 --json
 ```
 
+本文に加えて、添付画像・動画のURLと代替テキスト（alt）も出力します。
+本文が空の画像だけの投稿も読めます。
+
+### スレッドを遡って読む
+
+```bash
+python3 x_thread_secure.py 1234567890123456789 --thread --json
+```
+
+返信先の親投稿を最大10件まで遡り、古い順に並べて出力します。
+親が削除・非公開の場合は、取れた分だけを返します。
+貼った投稿より下の続き（自分への返信で続く分）は取得できません。
+
 ### ユーザーの最新投稿一覧を取得
 
 ```bash
 python3 x_timeline_secure.py Muse
 python3 x_timeline_secure.py @yabetchi_iPhone --count 10
 ```
+
+各投稿の本文と添付メディア（画像・動画URL、代替テキスト）をJSONで出力します。
 
 タイムライン版は `x_thread_secure.py` をインポートするため、同じディレクトリに置いてください。
 
@@ -43,3 +58,4 @@ python3 x_timeline_secure.py @yabetchi_iPhone --count 10
 ## セキュリティ
 
 入力検証、タイムアウト、レスポンスサイズ制限、エラー時の情報漏洩防止を実装しています。
+接続先は `api.twitter.com` と `x.com` のみで、ログイン情報やCookieは一切使いません。
